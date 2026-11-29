@@ -12,6 +12,7 @@ function showTab(signIn) {
   formNew.hidden = true;
   formIn.hidden = !signIn;
   formUp.hidden = signIn;
+  ensureCaptcha(signIn ? formIn : formUp);
   tabIn.setAttribute("aria-selected", String(signIn));
   tabUp.setAttribute("aria-selected", String(!signIn));
 }
@@ -22,6 +23,46 @@ function say(el, text, type) {
   el.textContent = text;
   el.className = "msg " + type;
   el.hidden = false;
+}
+
+/* ----- captcha (Cloudflare Turnstile): only active when TURNSTILE_SITE_KEY is set in config.js ----- */
+const siteKey = cfg.TURNSTILE_SITE_KEY || "";
+const captchaTokens = new Map(), captchaWidgets = new Map();
+function loadTurnstile() {
+  return new Promise((res, rej) => {
+    if (window.turnstile) return res();
+    const s = document.createElement("script");
+    s.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+    s.async = true; s.onload = res; s.onerror = () => rej(new Error("captcha"));
+    document.head.appendChild(s);
+  });
+}
+function ensureCaptcha(form) {
+  if (!siteKey || captchaWidgets.has(form)) return;
+  captchaWidgets.set(form, null);
+  const slot = document.createElement("div");
+  slot.style.margin = "10px 0";
+  form.querySelector("button[type=submit]").before(slot);
+  loadTurnstile().then(() => {
+    captchaWidgets.set(form, window.turnstile.render(slot, {
+      sitekey: siteKey,
+      callback: (t) => captchaTokens.set(form, t),
+      "expired-callback": () => captchaTokens.delete(form),
+      "error-callback": () => captchaTokens.delete(form)
+    }));
+  }).catch(() => captchaWidgets.delete(form));
+}
+function captchaToken(form) {
+  if (!siteKey) return undefined;
+  const t = captchaTokens.get(form);
+  if (!t) throw new Error("Please complete the check (tick the box) first, then try again.");
+  return t;
+}
+function resetCaptcha(form) {
+  if (!siteKey) return;
+  captchaTokens.delete(form);
+  const id = captchaWidgets.get(form);
+  if (id !== null && id !== undefined && window.turnstile) window.turnstile.reset(id);
 }
 
 function notReady(el) {
@@ -35,6 +76,7 @@ async function run(form, msgEl, action) {
   btn.disabled = true;
   try { await action(); }
   catch (err) { say(msgEl, err.message || "Something went wrong. Try again.", "error"); }
+  resetCaptcha(form);
   btn.disabled = false;
 }
 
@@ -43,7 +85,7 @@ formIn.addEventListener("submit", (e) => {
   e.preventDefault();
   const f = new FormData(formIn);
   run(formIn, $("msg-in"), async () => {
-    const { error } = await sb.auth.signInWithPassword({ email: f.get("email").trim(), password: f.get("password") });
+    const { error } = await sb.auth.signInWithPassword({ email: f.get("email").trim(), password: f.get("password"), options: { captchaToken: captchaToken(formIn) } });
     if (error) throw error;
     location.href = "dashboard.html";
   });
@@ -72,14 +114,15 @@ formUp.addEventListener("submit", (e) => {
   const whatsapp = SL.join(c ? c.dial : "", f.get("whatsapp"));
   if (whatsapp.length < 8) return say($("msg-up"), "Check your WhatsApp number and country.", "error");
   run(formUp, $("msg-up"), async () => {
-    const { error } = await sb.auth.signUp({
+    const { data, error } = await sb.auth.signUp({
       email: f.get("email").trim(),
       password: f.get("password"),
-      options: { data: { full_name: f.get("full_name").trim(), shop_name: f.get("shop_name").trim(), whatsapp, country: String(f.get("country")), currency: c ? c.cur : "" } }
+      options: { data: { full_name: f.get("full_name").trim(), shop_name: f.get("shop_name").trim(), whatsapp, country: String(f.get("country")), currency: c ? c.cur : "" }, captchaToken: captchaToken(formUp) }
     });
     if (error) throw error;
     formUp.reset();
-    say($("msg-up"), "Account created. Pay the subscription fee, and the admin will activate your account. You can sign in once it is active.", "ok");
+    const confirmFirst = !(data && data.session);
+    say($("msg-up"), (confirmFirst ? "Account created. We sent a confirmation link to your email, so open it first. " : "Account created. ") + "Pay the subscription fee, and the admin will activate your account. You can sign in once it is active.", "ok");
   });
 });
 
@@ -89,15 +132,17 @@ $("forgot").addEventListener("click", () => {
   formIn.hidden = true;
   formUp.hidden = true;
   formReset.hidden = false;
+  ensureCaptcha(formReset);
 });
 $("back").addEventListener("click", () => showTab(true));
+ensureCaptcha(formIn);
 
 formReset.addEventListener("submit", (e) => {
   e.preventDefault();
   const email = new FormData(formReset).get("email").trim();
   const redirectTo = location.origin + location.pathname.replace(/index\.html$/, "");
   run(formReset, $("msg-reset"), async () => {
-    const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo });
+    const { error } = await sb.auth.resetPasswordForEmail(email, { redirectTo, captchaToken: captchaToken(formReset) });
     if (error) throw error;
     say($("msg-reset"), "If this email has an account, a reset link is on its way. Check your inbox and your spam folder.", "ok");
   });
